@@ -1,0 +1,227 @@
+#!/usr/bin/python3
+# Nagios/Icinga plugin to check whether a newer Roundcube Webmail release is available.
+#
+# Copyright (c) 2026 Thomas Wagner
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+VERSION = "0.1.0"
+
+OK = 0
+WARNING = 1
+CRITICAL = 2
+UNKNOWN = 3
+
+STATE_TEXT = {OK: "OK", WARNING: "WARNING", CRITICAL: "CRITICAL", UNKNOWN: "UNKNOWN"}
+
+DEFAULT_API_URL = "https://api.github.com/repos/roundcube/roundcubemail/releases?per_page=50"
+DEFAULT_TIMEOUT = 15
+DEFAULT_SECURITY_PATTERN = r"(?im)^\s*[-*]\s*security:|\bsecurity update\b"
+VERSION_FILE = os.path.join("program", "include", "iniset.php")
+
+
+class PluginError(Exception):
+    def __init__(self, state, message):
+        super().__init__(message)
+        self.state = state
+        self.message = message
+
+
+def parse_version(text):
+    """(major, minor, patch) of '1.7.5', 'v1.7.5' or '1.7-git' (the suffix is ignored), None if it is no version."""
+    match = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def show(version):
+    return ".".join(str(part) for part in version)
+
+
+def installed_version(args):
+    """The version of the installation: --installed, or RCMAIL_VERSION from program/include/iniset.php."""
+    if args.installed:
+        version = parse_version(args.installed)
+        if version is None:
+            raise PluginError(UNKNOWN, "invalid version %r" % args.installed)
+        return version, args.installed
+    if not args.path:
+        raise PluginError(UNKNOWN, "give the Roundcube directory with -p or the version with --installed")
+    path = os.path.join(os.path.expanduser(args.path), VERSION_FILE)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError as err:
+        raise PluginError(UNKNOWN, "cannot read %s: %s" % (path, err.strerror or err))
+    match = re.search(r"define\(\s*['\"]RCMAIL_VERSION['\"]\s*,\s*['\"]([^'\"]+)['\"]", text)
+    if not match:
+        raise PluginError(UNKNOWN, "no RCMAIL_VERSION in %s" % path)
+    version = parse_version(match.group(1))
+    if version is None:
+        raise PluginError(UNKNOWN, "cannot read the version %r in %s" % (match.group(1), path))
+    return version, match.group(1)
+
+
+def fetch_releases(args):
+    """The published (not draft, not pre-release) releases as [{version, name, date, security}]."""
+    request = urllib.request.Request(args.api_url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "check_roundcube/%s" % VERSION,
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        if err.code in (403, 429):
+            raise PluginError(UNKNOWN, "release list refused (HTTP %d), probably the rate limit of the API" % err.code)
+        raise PluginError(UNKNOWN, "release list: HTTP %d" % err.code)
+    except urllib.error.URLError as err:
+        raise PluginError(UNKNOWN, "cannot reach %s: %s" % (args.api_url, err.reason))
+    except socket.timeout:
+        raise PluginError(UNKNOWN, "timeout after %gs while reading %s" % (args.timeout, args.api_url))
+    except (UnicodeDecodeError, ValueError):
+        raise PluginError(UNKNOWN, "no valid JSON returned by %s" % args.api_url)
+    if not isinstance(data, list):
+        raise PluginError(UNKNOWN, "unexpected answer from %s" % args.api_url)
+
+    pattern = re.compile(args.security_pattern)
+    releases = []
+    for item in data:
+        if item.get("draft") or item.get("prerelease"):
+            continue
+        version = parse_version(item.get("tag_name") or item.get("name") or "")
+        if version is None or re.search(r"(?i)(alpha|beta|rc)\d*\s*$", item.get("tag_name") or ""):
+            continue
+        published = item.get("published_at") or item.get("created_at")
+        try:
+            date = datetime.fromisoformat(published.replace("Z", "+00:00"))
+        except (AttributeError, ValueError):
+            date = None
+        name = item.get("name") or item.get("tag_name") or ""
+        text = name + "\n" + (item.get("body") or "")
+        releases.append({"version": version, "name": name, "date": date, "security": bool(pattern.search(text))})
+    if not releases:
+        raise PluginError(UNKNOWN, "no release found in the answer of %s" % args.api_url)
+    return releases
+
+
+def age_days(date, now):
+    return 0 if date is None else max(0, (now - date).days)
+
+
+def perfdata(label, value):
+    return "%s=%d;;;0" % (label, value)
+
+
+def check(args):
+    version, text = installed_version(args)
+    series = version[:2]
+    releases = fetch_releases(args)
+    now = datetime.now(timezone.utc)
+
+    newer = sorted((r for r in releases if r["version"][:2] == series and r["version"] > version),
+                   key=lambda r: r["version"])
+    other_series = sorted((r for r in releases if r["version"][:2] > series), key=lambda r: r["version"])
+    note = ""
+    if other_series:
+        note = "; a new series is available: %s" % show(other_series[-1]["version"])
+
+    behind = len(newer)
+    oldest_age = age_days(newer[0]["date"], now) if newer else 0
+    perf = [perfdata("releases_behind", behind), perfdata("days_behind", oldest_age)]
+
+    if not newer:
+        state = WARNING if (other_series and args.warn_new_series) else OK
+        return state, "Roundcube %s is the latest %s.x release%s" % (text, ".".join(map(str, series)), note), perf
+
+    latest = newer[-1]
+    security = [r for r in newer if r["security"]]
+    state = WARNING
+    reasons = []
+    if security:
+        state = CRITICAL
+        reasons.append("security update %s" % show(security[-1]["version"]))
+    if args.critical_days is not None and oldest_age >= args.critical_days:
+        state = CRITICAL
+        reasons.append("waiting for %d days" % oldest_age)
+    message = "Roundcube %s is installed, %s is available" % (text, show(latest["version"]))
+    if behind > 1:
+        message += " (%d releases behind)" % behind
+    if reasons:
+        message += ": " + ", ".join(reasons)
+    elif oldest_age:
+        message += " (released %d days ago)" % oldest_age
+    return state, message + note, perf
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error, which Nagios reads as CRITICAL; exit UNKNOWN instead."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        sys.stderr.write("%s: error: %s\n" % (self.prog, message))
+        sys.exit(UNKNOWN)
+
+
+def build_parser():
+    parser = ArgumentParser(
+        prog="check_roundcube",
+        description="Nagios/Icinga plugin: is a newer Roundcube Webmail release available than the installed one?",
+    )
+    parser.add_argument("-V", "--version", action="version", version="check_roundcube %s" % VERSION)
+    parser.add_argument("-p", "--path", help="Roundcube directory (the one with program/include/iniset.php)")
+    parser.add_argument("-i", "--installed", metavar="VERSION",
+                        help="installed version, instead of reading it from the Roundcube directory")
+    parser.add_argument("-c", "--critical-days", type=int, metavar="DAYS",
+                        help="CRITICAL when an available update of the installed series is older than this many days "
+                             "(a security update is always CRITICAL)")
+    parser.add_argument("-n", "--warn-new-series", action="store_true",
+                        help="WARNING when a newer series (e.g. 1.8 while 1.7 is installed) exists, even though the "
+                             "installed series is up to date")
+    parser.add_argument("--security-pattern", default=DEFAULT_SECURITY_PATTERN, metavar="REGEX",
+                        help="a release whose name or notes match this expression is a security update "
+                             "(default: %s)" % DEFAULT_SECURITY_PATTERN)
+    parser.add_argument("-u", "--api-url", default=DEFAULT_API_URL,
+                        help="URL of the list of releases (GitHub API format)")
+    parser.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help="timeout in seconds (default: %d)" % DEFAULT_TIMEOUT)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        re.compile(args.security_pattern)
+    except re.error as err:
+        print("ROUNDCUBE UNKNOWN - invalid --security-pattern: %s" % err)
+        return UNKNOWN
+    try:
+        state, message, perf = check(args)
+    except PluginError as err:
+        print("ROUNDCUBE %s - %s" % (STATE_TEXT[err.state], err.message))
+        return err.state
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as err:
+        print("ROUNDCUBE UNKNOWN - unexpected answer from the server: %r" % (err,))
+        return UNKNOWN
+    output = "ROUNDCUBE %s - %s" % (STATE_TEXT[state], message)
+    if perf:
+        output += " | " + " ".join(perf)
+    print(output)
+    return state
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(UNKNOWN)
